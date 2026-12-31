@@ -18,6 +18,7 @@ data class ActiveSession(
     val id: String,
     val subject: String,
     val roomCode: String,
+    val networkProfile: String,
     val startedAt: String,
     val plannedEndAt: String,
     val startWindowEnd: String,
@@ -36,6 +37,27 @@ data class DeviceEnrollmentReceipt(
     val name: String,
     val bindingHash: String,
     val status: String,
+)
+data class TimetableSlot(
+    val id: String,
+    val subjectCode: String,
+    val subjectName: String,
+    val subjectType: String,
+    val teacherName: String,
+    val roomName: String,
+    val slotIndex: Int,
+    val startTime: String,
+    val endTime: String,
+    val sessionType: String,
+)
+data class SubjectAttendanceSummary(
+    val subjectId: String,
+    val code: String,
+    val name: String,
+    val attended: Int,
+    val total: Int,
+    val percentage: Double,
+    val below75: Boolean,
 )
 
 
@@ -101,6 +123,19 @@ class AttendanceApi(baseUrl: String, private val context: Context) {
         AttendanceReceipt(response.optString("timestamp"))
     }
 
+    suspend fun submitBackupPin(
+        sessionId: String,
+        studentId: String,
+        pin: String,
+    ): AttendanceReceipt = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("sessionId", sessionId)
+            .put("studentId", studentId)
+            .put("pin", pin)
+        val response = request("/api/attendance/mark", "POST", body)
+        AttendanceReceipt(response.optString("timestamp"))
+    }
+
     suspend fun getBeaconChallenge(
         sessionId: String,
         studentId: String,
@@ -132,12 +167,64 @@ class AttendanceApi(baseUrl: String, private val context: Context) {
             id = session.optString("id"),
             subject = session.optString("subject", "Class session"),
             roomCode = session.optString("roomCode"),
+            networkProfile = session.optString("networkProfile"),
             startedAt = session.optString("startedAt"),
             plannedEndAt = session.optString("plannedEndAt"),
             startWindowEnd = session.optString("startWindowEnd"),
             endWindowStart = session.optString("endWindowStart"),
         ).also {
             if (it.id.isBlank()) throw IOException("The active session is missing its ID.")
+        }
+    }
+
+    suspend fun getStudentTimetable(
+        studentId: String,
+        bindingHash: String,
+        date: String,
+    ): List<TimetableSlot> = withContext(Dispatchers.IO) {
+        val response = request(
+            "/api/student/timetable?studentId=${java.net.URLEncoder.encode(studentId, "UTF-8")}" +
+                "&bindingHash=${java.net.URLEncoder.encode(bindingHash, "UTF-8")}" +
+                "&date=${java.net.URLEncoder.encode(date, "UTF-8")}",
+        )
+        val slots = response.optJSONArray("slots")
+        (0 until (slots?.length() ?: 0)).mapNotNull { index ->
+            val slot = slots?.optJSONObject(index) ?: return@mapNotNull null
+            TimetableSlot(
+                id = slot.optString("id"),
+                subjectCode = slot.optString("subjectCode"),
+                subjectName = slot.optString("subjectName"),
+                subjectType = slot.optString("subjectType"),
+                teacherName = slot.optString("teacherName"),
+                roomName = slot.optString("roomName"),
+                slotIndex = slot.optInt("slotIndex"),
+                startTime = slot.optString("startTime"),
+                endTime = slot.optString("endTime"),
+                sessionType = slot.optString("sessionType"),
+            )
+        }
+    }
+
+    suspend fun getSubjectAttendance(
+        studentId: String,
+        bindingHash: String,
+    ): List<SubjectAttendanceSummary> = withContext(Dispatchers.IO) {
+        val response = request(
+            "/api/student/subject-attendance?studentId=${java.net.URLEncoder.encode(studentId, "UTF-8")}" +
+                "&bindingHash=${java.net.URLEncoder.encode(bindingHash, "UTF-8")}",
+        )
+        val subjects = response.optJSONArray("subjects")
+        (0 until (subjects?.length() ?: 0)).mapNotNull { index ->
+            val subject = subjects?.optJSONObject(index) ?: return@mapNotNull null
+            SubjectAttendanceSummary(
+                subjectId = subject.optString("subjectId"),
+                code = subject.optString("code"),
+                name = subject.optString("name"),
+                attended = subject.optInt("attended"),
+                total = subject.optInt("total"),
+                percentage = subject.optDouble("percentage"),
+                below75 = subject.optBoolean("below75"),
+            )
         }
     }
 

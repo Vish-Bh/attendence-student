@@ -55,9 +55,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
@@ -105,6 +107,7 @@ private fun StudentAttendanceApp(preferences: AppPreferences) {
     var isTestingConnection by remember { mutableStateOf(false) }
 
     var activeSession by remember { mutableStateOf<ActiveSession?>(null) }
+    var currentTimeMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     var isLoadingSession by remember { mutableStateOf(false) }
     var sessionMessage by remember { mutableStateOf("") }
     var studentName by rememberSaveable { mutableStateOf(preferences.studentName) }
@@ -112,12 +115,21 @@ private fun StudentAttendanceApp(preferences: AppPreferences) {
     var isMarkingAttendance by remember { mutableStateOf(false) }
     var attendanceMessage by remember { mutableStateOf("") }
     var attendanceSucceeded by remember { mutableStateOf(false) }
+    var timetableSlots by remember { mutableStateOf<List<TimetableSlot>>(emptyList()) }
+    var subjectAttendance by remember { mutableStateOf<List<SubjectAttendanceSummary>>(emptyList()) }
     var qrPayload by rememberSaveable { mutableStateOf("") }
     var isEnrolling by remember { mutableStateOf(false) }
     var enrollmentMessage by remember { mutableStateOf("") }
     var enrollmentSucceeded by remember { mutableStateOf(preferences.bindingHash.isNotBlank()) }
 
     val api = remember(serverUrl, context) { AttendanceApi(serverUrl, context) }
+
+    LaunchedEffect(activeSession?.id) {
+        while (activeSession != null) {
+            currentTimeMillis = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
 
     fun clearLocalDeviceCredentials() {
         try {
@@ -142,6 +154,18 @@ private fun StudentAttendanceApp(preferences: AppPreferences) {
                     null
                 } else {
                     api.getActiveSession(preferences.studentId, preferences.bindingHash)
+                }
+                if (preferences.studentId.isNotBlank() && preferences.bindingHash.isNotBlank()) {
+                    val today = LocalDate.now().toString()
+                    timetableSlots = api.getStudentTimetable(
+                        preferences.studentId,
+                        preferences.bindingHash,
+                        today,
+                    )
+                    subjectAttendance = api.getSubjectAttendance(
+                        preferences.studentId,
+                        preferences.bindingHash,
+                    )
                 }
                 connectionState = ConnectionState.CONNECTED
                 if (activeSession == null) {
@@ -303,6 +327,10 @@ private fun StudentAttendanceApp(preferences: AppPreferences) {
                     isLoadingSession = isLoadingSession,
                     sessionMessage = sessionMessage,
                     onRefreshSession = ::refreshSession,
+                    currentTimeMillis = currentTimeMillis,
+                    networkConnected = connectionState == ConnectionState.CONNECTED,
+                    timetableSlots = timetableSlots,
+                    subjectAttendance = subjectAttendance,
                     studentName = studentName,
                     onStudentNameChange = {
                         studentName = it
@@ -316,6 +344,37 @@ private fun StudentAttendanceApp(preferences: AppPreferences) {
                     isMarkingAttendance = isMarkingAttendance,
                     attendanceMessage = attendanceMessage,
                     attendanceSucceeded = attendanceSucceeded,
+                    onSubmitBackupPin = { pin ->
+                        val session = activeSession
+                        if (session == null || preferences.studentId.isBlank()) {
+                            attendanceSucceeded = false
+                            attendanceMessage = "Refresh the active session and confirm your student device is enrolled."
+                        } else {
+                            scope.launch {
+                                isMarkingAttendance = true
+                                attendanceMessage = ""
+                                try {
+                                    val receipt = api.submitBackupPin(
+                                        sessionId = session.id,
+                                        studentId = preferences.studentId,
+                                        pin = pin,
+                                    )
+                                    attendanceSucceeded = true
+                                    attendanceMessage = "Backup PIN check-in recorded at ${formatTimestamp(receipt.timestamp)}."
+                                } catch (error: AttendanceApiException) {
+                                    attendanceSucceeded = false
+                                    attendanceMessage = error.toAttendanceMessage()
+                                } catch (error: Exception) {
+                                    connectionState = ConnectionState.DISCONNECTED
+                                    attendanceSucceeded = false
+                                    attendanceMessage = error.message
+                                        ?: "Could not submit the backup PIN. Check your connection and try again."
+                                } finally {
+                                    isMarkingAttendance = false
+                                }
+                            }
+                        }
+                    },
                     onMarkAttendance = { checkpoint ->
                         val session = activeSession
                         if (session == null) {
@@ -638,6 +697,10 @@ private fun CheckInScreen(
     isLoadingSession: Boolean,
     sessionMessage: String,
     onRefreshSession: () -> Unit,
+    currentTimeMillis: Long,
+    networkConnected: Boolean,
+    timetableSlots: List<TimetableSlot>,
+    subjectAttendance: List<SubjectAttendanceSummary>,
     studentName: String,
     onStudentNameChange: (String) -> Unit,
     rollNumber: String,
@@ -645,8 +708,10 @@ private fun CheckInScreen(
     isMarkingAttendance: Boolean,
     attendanceMessage: String,
     attendanceSucceeded: Boolean,
+    onSubmitBackupPin: (String) -> Unit,
     onMarkAttendance: (String) -> Unit
 ) {
+    var backupPin by rememberSaveable { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(15.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("Your class check-in", fontSize = 25.sp, fontWeight = FontWeight.Bold, color = Ink)
@@ -657,8 +722,66 @@ private fun CheckInScreen(
             session = session,
             isLoading = isLoadingSession,
             message = sessionMessage,
-            onRefresh = onRefreshSession
+            onRefresh = onRefreshSession,
+            currentTimeMillis = currentTimeMillis,
+            networkConnected = networkConnected,
+            isMarkingAttendance = isMarkingAttendance,
+            onMarkAttendance = onMarkAttendance,
         )
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("TODAY'S TIMETABLE", fontSize = 10.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold, color = Muted)
+                if (timetableSlots.isEmpty()) {
+                    Text("No timetable slots for today.", fontSize = 12.sp, color = Muted)
+                } else {
+                    timetableSlots.forEach { slot ->
+                        val live = session?.subject == slot.subjectName
+                        Text(
+                            "${slot.startTime}-${slot.endTime}  ${slot.subjectCode} — ${slot.subjectName}",
+                            fontSize = 12.sp,
+                            fontWeight = if (live) FontWeight.Bold else FontWeight.Normal,
+                            color = if (live) Green else Ink,
+                        )
+                        Text(
+                            "${slot.roomName} · ${slot.teacherName} · ${slot.sessionType}${if (live) " · LIVE NOW" else ""}",
+                            fontSize = 10.sp,
+                            color = if (live) Green else Muted,
+                        )
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text("SUBJECT ATTENDANCE", fontSize = 10.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold, color = Muted)
+                if (subjectAttendance.isEmpty()) {
+                    Text("No attendance summary yet.", fontSize = 12.sp, color = Muted)
+                } else {
+                    subjectAttendance.forEach { subject ->
+                        Text(
+                            "${subject.code}: ${subject.attended}/${subject.total} (${subject.percentage}%)",
+                            fontSize = 12.sp,
+                            fontWeight = if (subject.below75) FontWeight.Bold else FontWeight.Normal,
+                            color = if (subject.below75) Red else Ink,
+                        )
+                    }
+                }
+            }
+        }
 
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -698,6 +821,31 @@ private fun CheckInScreen(
                         Text(if (isMarkingAttendance) "Submitting…" else "END", fontWeight = FontWeight.SemiBold)
                     }
                 }
+                HorizontalDivider()
+                Text("Backup PIN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                Text("Use the 6-digit code shown by your teacher if normal check-in is unavailable.", fontSize = 10.sp, color = Muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = backupPin,
+                        onValueChange = { value -> backupPin = value.filter { it.isDigit() }.take(6) },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("6-digit PIN") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                    Button(
+                        onClick = { onSubmitBackupPin(backupPin) },
+                        enabled = backupPin.length == 6 && !isMarkingAttendance && session != null,
+                        modifier = Modifier.height(49.dp),
+                        shape = RoundedCornerShape(11.dp),
+                    ) {
+                        Text("Check in", fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 Text(
                     "Identity is cryptographically bound to this Android device.",
                     color = Muted,
@@ -714,7 +862,11 @@ private fun SessionCard(
     session: ActiveSession?,
     isLoading: Boolean,
     message: String,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    currentTimeMillis: Long,
+    networkConnected: Boolean,
+    isMarkingAttendance: Boolean,
+    onMarkAttendance: (String) -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -746,12 +898,59 @@ private fun SessionCard(
             }
             if (session != null) {
                 HorizontalDivider(color = Color(0xFFEFF1F5))
+                Surface(
+                    color = if (networkConnected) Color(0xFFEAF8F2) else Color(0xFFFFF0F0),
+                    shape = RoundedCornerShape(9.dp),
+                ) {
+                    Text(
+                        if (networkConnected) "Connected to ${session.networkProfile.ifBlank { "Classroom network" }}"
+                        else "Classroom network not verified",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        color = if (networkConnected) Green else Red,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     SessionDetail("SESSION ID", session.id, Modifier.weight(1f))
                     SessionDetail("CLASSROOM", session.roomCode.ifBlank { "Not specified" }, Modifier.weight(1f))
+                }
+                val remainingMillis = (runCatching { Instant.parse(session.plannedEndAt).toEpochMilli() }.getOrNull()
+                    ?: currentTimeMillis) - currentTimeMillis
+                val remainingSeconds = (remainingMillis / 1000).coerceAtLeast(0)
+                val countdown = String.format("%02d:%02d", remainingSeconds / 60, remainingSeconds % 60)
+                Text(
+                    if (remainingSeconds > 0) "Session ends in $countdown" else "Session time has ended",
+                    fontSize = 14.sp,
+                    color = if (remainingSeconds > 0) Green else Red,
+                    fontWeight = FontWeight.Bold,
+                )
+                val checkpoint = runCatching {
+                    val start = Instant.parse(session.startedAt).toEpochMilli()
+                    val startEnd = Instant.parse(session.startWindowEnd).toEpochMilli()
+                    val endStart = Instant.parse(session.endWindowStart).toEpochMilli()
+                    val end = Instant.parse(session.plannedEndAt).toEpochMilli()
+                    when {
+                        currentTimeMillis in start..startEnd -> "START"
+                        currentTimeMillis in endStart..end -> "END"
+                        else -> null
+                    }
+                }.getOrNull()
+                Button(
+                    onClick = { checkpoint?.let(onMarkAttendance) },
+                    enabled = checkpoint != null && !isMarkingAttendance,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(11.dp),
+                ) {
+                    Text(
+                        if (isMarkingAttendance) "Submitting attendance…"
+                        else if (checkpoint != null) "Mark $checkpoint attendance"
+                        else "Attendance check-in is not open",
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             } else if (message.isNotBlank()) {
                 Text(message, color = if (isLoading) Muted else Red, fontSize = 11.sp, lineHeight = 16.sp)
@@ -833,6 +1032,7 @@ private fun AttendanceApiException.toAttendanceMessage(): String = when (statusC
     403 -> when (code) {
         "CHECKPOINT_WINDOW_CLOSED" -> message
         "DEVICE_REVOKED" -> "This device was revoked. Its local credentials have been cleared."
+        "INVALID_BACKUP_PIN" -> "That PIN is incorrect or expired. Ask your teacher for the current PIN."
         else -> "This device is not approved or is not on the class network. Connect to classroom Wi-Fi and try again."
     }
     409 -> "Already marked present for this session."
